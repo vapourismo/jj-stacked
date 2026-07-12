@@ -8,8 +8,11 @@ When working with stacked branches in Jujutsu, each PR should target the previou
 
 ## Solution
 
-`jj_stacked_prs.py` automatically updates GitHub PR target branches based on your local jj bookmark relationships. For a stack of bookmarks A → B → C, it ensures:
+`jj_stacked_prs.py` offers to create missing draft PRs and automatically updates
+GitHub PR target branches based on your local jj bookmark relationships. For a
+stack of bookmarks A → B → C, it ensures:
 
+- local bookmarks whose branches already exist on GitHub can get a draft PR
 - B's PR targets A (if A has a PR) or `main` (if not)
 - C's PR targets B (if B has a PR) or the nearest ancestor with a PR
 
@@ -37,10 +40,10 @@ must be run in a jj repository with a GitHub remote.
 Run from any jj repository with a GitHub remote:
 
 ```bash
-# Preview what would be updated
+# Preview draft creation and base-branch updates
 ./jj_stacked_prs.py --dry-run
 
-# Update PR target branches
+# Interactively create drafts, then update PR target branches
 ./jj_stacked_prs.py
 
 # Verbose output
@@ -49,6 +52,17 @@ Run from any jj repository with a GitHub remote:
 # Run through Nix (arguments after -- are passed to the tool)
 nix run . -- --verbose --dry-run
 ```
+
+Both normal and dry-run operation are interactive. For each eligible bookmark,
+the command shows its branch, proposed title, and computed base, then accepts
+`y`/`yes` or `n`/`no` (case-insensitively). Invalid answers are prompted again.
+End-of-file stops any remaining creation prompts cleanly; existing PRs are still
+checked for base-branch updates.
+
+`--dry-run` asks the same questions but never invokes a mutating `gh` command.
+Accepted drafts are simulated as the command walks the stack, so later proposed
+drafts and PR updates show the bases they would have if all accepted changes
+were applied.
 
 ## Example
 
@@ -70,12 +84,43 @@ Result:
   feature-c PR → targets feature-b
 ```
 
+On the next run, `feature-a` is eligible for a new draft PR because its previous
+PR was closed without merging. If accepted, it becomes the base for
+`feature-b` again before existing PRs are retargeted.
+
+## Draft PR Eligibility
+
+A bookmark is offered for draft creation when all of the following are true:
+
+- it is a local jj bookmark and a branch with the same name exists in the
+  current GitHub repository
+- it is not the repository's default branch
+- it has no open or merged PR
+
+A branch with only closed PRs is eligible for a new draft. Remote-only GitHub
+branches and local-only bookmarks are ignored, and the tool never pushes a
+bookmark. Prompts are ordered ancestor-first, with alphabetical ordering used
+for unrelated bookmarks.
+
+The draft title is the first line of the bookmark tip commit's description. The
+remaining lines become the body after surrounding blank lines are removed;
+internal formatting is preserved. A bookmark with a blank first line is skipped
+with a warning.
+
+Each accepted draft is created non-interactively through `gh` as a draft with
+an explicit head, base, title, and body. Its base is the nearest ancestor with
+an open PR or a draft successfully accepted earlier in the run, falling back to
+the repository default branch. A failed creation is reported and processing
+continues, but that branch is not used as a base for descendants.
+
 ## How It Works
 
-1. Queries jj for local bookmarks and their commit ancestry
-2. Fetches open PRs from GitHub
-3. For each bookmark with a PR, traverses ancestors to find the nearest bookmark that also has a PR
-4. Updates PRs whose current base differs from the computed target
+1. Queries jj for local bookmarks, tip commit descriptions, and commit ancestry
+2. Fetches all GitHub branches, the default branch, and PRs in every state
+3. Offers eligible bookmarks for draft creation in ancestor-first order
+4. For each accepted draft and existing open PR, traverses ancestors with BFS
+   to find the nearest bookmark with an open PR
+5. Updates existing open PRs whose current base differs from the computed target
 
 ## License
 

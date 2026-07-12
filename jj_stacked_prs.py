@@ -1,15 +1,26 @@
 #!/usr/bin/env python3
-"""Update GitHub PR target branches based on jj bookmark relationships.
+"""Create and maintain stacked GitHub pull requests for jj bookmarks.
 
 When bookmarks are stacked (A → B → C), PRs should target the previous
-bookmark's branch if it has a PR, otherwise target the default branch (main).
+bookmark's branch if it has an open PR, otherwise the repository default branch.
 """
 
 import argparse
+import heapq
 import json
 import subprocess
 import sys
 from collections import deque
+from dataclasses import dataclass
+from typing import Callable, Optional, Sequence
+
+
+@dataclass(frozen=True)
+class Bookmark:
+    """A local bookmark and the commit metadata needed to create its PR."""
+
+    commit_id: str
+    description: str
 
 
 def run_command(cmd: list[str]) -> str:
@@ -20,25 +31,35 @@ def run_command(cmd: list[str]) -> str:
     return result.stdout
 
 
-def get_bookmarks() -> dict[str, str]:
-    """Return {bookmark_name: commit_id} for all local bookmarks."""
+def get_bookmarks() -> dict[str, Bookmark]:
+    """Return local bookmarks with their tip commit IDs and descriptions."""
     output = run_command(
         [
             "jj",
             "bookmark",
             "list",
             "-T",
-            'if(self.normal_target(), self.name() ++ "\\t" ++ self.normal_target().commit_id() ++ "\\n")',
+            "if(self.normal_target(), "
+            'self.name() ++ "\\t" ++ '
+            'self.normal_target().commit_id() ++ "\\t" ++ '
+            'self.normal_target().description().escape_json() ++ "\\n")',
             "--no-pager",
         ]
     )
 
     bookmarks = {}
-    for line in output.strip().split("\n"):
-        if not line or "\t" not in line:
+    for line in output.splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) != 3:
             continue
-        name, commit_id = line.split("\t", 1)
-        bookmarks[name] = commit_id
+        name, commit_id, encoded_description = parts
+        try:
+            description = json.loads(encoded_description)
+        except json.JSONDecodeError as error:
+            raise RuntimeError(
+                f"Could not parse description for bookmark '{name}': {error}"
+            ) from error
+        bookmarks[name] = Bookmark(commit_id, description)
 
     return bookmarks
 
@@ -59,32 +80,46 @@ def get_commit_parents() -> dict[str, list[str]]:
     )
 
     commit_parents = {}
-    for line in output.strip().split("\n"):
-        if not line or "\t" not in line:
+    for line in output.splitlines():
+        if "\t" not in line:
             continue
         commit_id, parents_str = line.split("\t", 1)
-        parents = [p for p in parents_str.split(",") if p]
-        commit_parents[commit_id] = parents
+        commit_parents[commit_id] = [p for p in parents_str.split(",") if p]
 
     return commit_parents
 
 
-def get_open_prs() -> dict[str, dict]:
-    """Return {head_branch: {number, baseRefName}} for open PRs."""
+def get_github_branches() -> set[str]:
+    """Return all branch names in the current GitHub repository."""
+    output = run_command(
+        [
+            "gh",
+            "api",
+            "--paginate",
+            "repos/{owner}/{repo}/branches",
+            "--jq",
+            ".[].name",
+        ]
+    )
+    return {line for line in output.splitlines() if line}
+
+
+def get_prs() -> list[dict]:
+    """Return PRs in every state for the current GitHub repository."""
     output = run_command(
         [
             "gh",
             "pr",
             "list",
             "--state",
-            "open",
+            "all",
+            "--limit",
+            "1000",
             "--json",
-            "headRefName,baseRefName,number",
+            "headRefName,baseRefName,number,state,isDraft",
         ]
     )
-
-    prs = json.loads(output)
-    return {pr["headRefName"]: pr for pr in prs}
+    return json.loads(output)
 
 
 def get_default_branch() -> str:
@@ -92,6 +127,104 @@ def get_default_branch() -> str:
     output = run_command(["gh", "repo", "view", "--json", "defaultBranchRef"])
     data = json.loads(output)
     return data.get("defaultBranchRef", {}).get("name", "main")
+
+
+def split_pr_description(description: str) -> tuple[str, str]:
+    """Derive a PR title and body from a full commit description."""
+    lines = description.splitlines()
+    if not lines:
+        return "", ""
+
+    title = lines[0]
+    body_lines = lines[1:]
+    while body_lines and not body_lines[0].strip():
+        body_lines.pop(0)
+    while body_lines and not body_lines[-1].strip():
+        body_lines.pop()
+    return title, "\n".join(body_lines)
+
+
+def get_open_prs(prs: Sequence[dict]) -> dict[str, dict]:
+    """Index open PRs by their head branch."""
+    return {
+        pr["headRefName"]: pr
+        for pr in prs
+        if str(pr.get("state", "")).upper() == "OPEN"
+    }
+
+
+def find_draft_candidates(
+    bookmarks: dict[str, Bookmark],
+    github_branches: set[str],
+    prs: Sequence[dict],
+    default_branch: str,
+) -> set[str]:
+    """Find local GitHub branches without an open or merged PR."""
+    suppressed = {
+        pr["headRefName"]
+        for pr in prs
+        if str(pr.get("state", "")).upper() in {"OPEN", "MERGED"}
+    }
+    return set(bookmarks) & github_branches - {default_branch} - suppressed
+
+
+def _ancestor_candidate_bookmarks(
+    bookmark: str,
+    candidates: set[str],
+    bookmark_to_commit: dict[str, str],
+    commit_to_bookmarks: dict[str, list[str]],
+    commit_parents: dict[str, list[str]],
+) -> set[str]:
+    """Return candidate bookmarks found anywhere in a bookmark's ancestry."""
+    ancestors = set()
+    visited = set()
+    queue = deque(commit_parents.get(bookmark_to_commit[bookmark], []))
+    while queue:
+        commit = queue.popleft()
+        if commit in visited:
+            continue
+        visited.add(commit)
+        ancestors.update(candidates & set(commit_to_bookmarks.get(commit, [])))
+        queue.extend(commit_parents.get(commit, []))
+    return ancestors
+
+
+def order_bookmarks_ancestor_first(
+    candidates: set[str],
+    bookmark_to_commit: dict[str, str],
+    commit_to_bookmarks: dict[str, list[str]],
+    commit_parents: dict[str, list[str]],
+) -> list[str]:
+    """Topologically order candidates, alphabetically breaking unrelated ties."""
+    descendants = {bookmark: set() for bookmark in candidates}
+    indegree = {bookmark: 0 for bookmark in candidates}
+
+    for descendant in candidates:
+        for ancestor in _ancestor_candidate_bookmarks(
+            descendant,
+            candidates,
+            bookmark_to_commit,
+            commit_to_bookmarks,
+            commit_parents,
+        ):
+            if descendant not in descendants[ancestor]:
+                descendants[ancestor].add(descendant)
+                indegree[descendant] += 1
+
+    ready = [bookmark for bookmark, degree in indegree.items() if degree == 0]
+    heapq.heapify(ready)
+    ordered = []
+    while ready:
+        bookmark = heapq.heappop(ready)
+        ordered.append(bookmark)
+        for descendant in sorted(descendants[bookmark]):
+            indegree[descendant] -= 1
+            if indegree[descendant] == 0:
+                heapq.heappush(ready, descendant)
+
+    # Commit ancestry is acyclic, but retain deterministic behavior for malformed data.
+    ordered.extend(sorted(candidates - set(ordered)))
+    return ordered
 
 
 def find_target_branch(
@@ -102,125 +235,156 @@ def find_target_branch(
     bookmarks_with_prs: set[str],
     default_branch: str,
 ) -> str:
-    """Find the target branch for a bookmark's PR using BFS ancestor traversal.
-
-    Returns the nearest ancestor bookmark that has a PR, or the default branch.
-    """
+    """Find the nearest ancestor bookmark with an open PR using BFS."""
     commit_id = bookmark_to_commit.get(bookmark)
     if not commit_id:
         return default_branch
 
-    # BFS through parent commits
     visited = set()
-    queue = deque()
-
-    # Start with parents of the bookmark's commit
-    for parent in commit_parents.get(commit_id, []):
-        queue.append(parent)
-
+    queue = deque(commit_parents.get(commit_id, []))
     while queue:
         current_commit = queue.popleft()
-
         if current_commit in visited:
             continue
         visited.add(current_commit)
 
-        # Check if any bookmark on this commit has a PR
-        for bm in commit_to_bookmarks.get(current_commit, []):
-            if bm in bookmarks_with_prs and bm != bookmark:
-                return bm
+        for candidate in sorted(commit_to_bookmarks.get(current_commit, [])):
+            if candidate in bookmarks_with_prs and candidate != bookmark:
+                return candidate
 
-        # Add parents to queue
-        for parent in commit_parents.get(current_commit, []):
-            if parent not in visited:
-                queue.append(parent)
+        queue.extend(
+            parent
+            for parent in commit_parents.get(current_commit, [])
+            if parent not in visited
+        )
 
     return default_branch
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Update GitHub PR target branches based on jj bookmark relationships."
-    )
-    parser.add_argument(
-        "--dry-run",
-        "-n",
-        action="store_true",
-        help="Show what would be updated without making changes",
-    )
-    parser.add_argument(
-        "--verbose", "-v", action="store_true", help="Show detailed output"
-    )
-    args = parser.parse_args()
+def prompt_for_draft(
+    branch: str,
+    title: str,
+    base: str,
+    input_fn: Optional[Callable[[str], str]] = None,
+) -> Optional[bool]:
+    """Ask whether to create a draft; return None when stdin reaches EOF."""
+    if input_fn is None:
+        input_fn = input
 
-    # Check tools are available
-    for tool in ["jj", "gh"]:
+    print(f"Draft PR for '{branch}':")
+    print(f"  Title: {title}")
+    print(f"  Base: {base}")
+    while True:
         try:
-            run_command([tool, "--version"])
-        except (RuntimeError, FileNotFoundError):
-            print(f"Error: '{tool}' command not found", file=sys.stderr)
-            sys.exit(1)
+            answer = input_fn("Create draft PR? [y/n] ").strip().lower()
+        except EOFError:
+            return None
+        if answer in {"y", "yes"}:
+            return True
+        if answer in {"n", "no"}:
+            return False
+        print("Please answer 'y' or 'n'.")
 
-    # Gather data from jj
-    if args.verbose:
-        print("Fetching bookmarks from jj...")
-    bookmark_to_commit = get_bookmarks()
 
-    if not bookmark_to_commit:
-        print("No bookmarks found.")
-        return
+def create_draft_pr(branch: str, base: str, title: str, body: str) -> None:
+    """Create a draft PR using fully non-interactive gh arguments."""
+    run_command(
+        [
+            "gh",
+            "pr",
+            "create",
+            "--draft",
+            "--head",
+            branch,
+            "--base",
+            base,
+            "--title",
+            title,
+            "--body",
+            body,
+        ]
+    )
 
-    if args.verbose:
-        print(f"Found {len(bookmark_to_commit)} bookmarks")
 
-    # Build reverse mapping: commit -> bookmarks
-    commit_to_bookmarks: dict[str, list[str]] = {}
-    for bm, commit in bookmark_to_commit.items():
-        commit_to_bookmarks.setdefault(commit, []).append(bm)
+def create_missing_drafts(
+    candidates: set[str],
+    bookmarks: dict[str, Bookmark],
+    bookmark_to_commit: dict[str, str],
+    commit_to_bookmarks: dict[str, list[str]],
+    commit_parents: dict[str, list[str]],
+    bookmarks_with_prs: set[str],
+    default_branch: str,
+    dry_run: bool,
+) -> tuple[set[str], int]:
+    """Prompt for eligible bookmarks and return successful/simulated drafts."""
+    successful = set()
+    count = 0
+    ordered = order_bookmarks_ancestor_first(
+        candidates,
+        bookmark_to_commit,
+        commit_to_bookmarks,
+        commit_parents,
+    )
 
-    # Get commit ancestry graph
-    if args.verbose:
-        print("Building commit ancestry graph...")
-    commit_parents = get_commit_parents()
+    for index, branch in enumerate(ordered):
+        title, body = split_pr_description(bookmarks[branch].description)
+        if not title.strip():
+            print(
+                f"Warning: skipping '{branch}' because its commit description has a blank title.",
+                file=sys.stderr,
+            )
+            continue
 
-    # Gather data from GitHub
-    if args.verbose:
-        print("Fetching open PRs from GitHub...")
-    try:
-        open_prs = get_open_prs()
-    except RuntimeError as e:
-        print(f"Error fetching PRs: {e}", file=sys.stderr)
-        sys.exit(1)
+        base = find_target_branch(
+            branch,
+            bookmark_to_commit,
+            commit_to_bookmarks,
+            commit_parents,
+            bookmarks_with_prs | successful,
+            default_branch,
+        )
+        accepted = prompt_for_draft(branch, title, base)
+        if accepted is None:
+            remaining = len(ordered) - index - 1
+            suffix = f" ({remaining} remaining)" if remaining else ""
+            print(f"Input closed; skipping further draft PR prompts{suffix}.")
+            break
+        if not accepted:
+            print(f"Skipped draft PR for '{branch}'.")
+            continue
 
-    if not open_prs:
-        print("No open PRs found.")
-        return
+        if dry_run:
+            print(f"Would create draft PR: {branch} → {base} (title: {title})")
+            successful.add(branch)
+            count += 1
+            continue
 
-    if args.verbose:
-        print(f"Found {len(open_prs)} open PRs")
+        print(f"Creating draft PR: {branch} → {base}")
+        try:
+            create_draft_pr(branch, base, title, body)
+        except RuntimeError as error:
+            print(f"  Error creating draft PR for '{branch}': {error}", file=sys.stderr)
+            continue
+        print(f"Created draft PR for '{branch}'.")
+        successful.add(branch)
+        count += 1
 
-    # Get default branch
-    try:
-        default_branch = get_default_branch()
-    except RuntimeError:
-        default_branch = "main"
+    return successful, count
 
-    if args.verbose:
-        print(f"Default branch: {default_branch}")
 
-    # Find bookmarks that have PRs
-    bookmarks_with_prs = set(open_prs.keys()) & set(bookmark_to_commit.keys())
-
-    if not bookmarks_with_prs:
-        print("No bookmarks have associated PRs.")
-        return
-
-    # Compute and apply updates
+def retarget_open_prs(
+    open_prs: dict[str, dict],
+    bookmark_to_commit: dict[str, str],
+    commit_to_bookmarks: dict[str, list[str]],
+    commit_parents: dict[str, list[str]],
+    bookmarks_with_prs: set[str],
+    default_branch: str,
+    dry_run: bool,
+) -> int:
+    """Retarget existing open PRs and return the changed/simulated count."""
     updates = []
-    for bookmark in bookmarks_with_prs:
+    for bookmark in sorted(set(open_prs) & set(bookmark_to_commit)):
         pr = open_prs[bookmark]
-        current_base = pr["baseRefName"]
-
         target = find_target_branch(
             bookmark,
             bookmark_to_commit,
@@ -229,47 +393,126 @@ def main():
             bookmarks_with_prs,
             default_branch,
         )
+        if target != pr["baseRefName"]:
+            updates.append((bookmark, pr, target))
 
-        if target != current_base:
-            updates.append(
-                {
-                    "bookmark": bookmark,
-                    "pr_number": pr["number"],
-                    "current_base": current_base,
-                    "new_base": target,
-                }
-            )
+    changed = 0
+    for bookmark, pr, target in updates:
+        message = f"PR #{pr['number']} ({bookmark}): {pr['baseRefName']} → {target}"
+        if dry_run:
+            print(f"Would update: {message}")
+            changed += 1
+            continue
+
+        print(f"Updating: {message}")
+        try:
+            run_command(["gh", "pr", "edit", str(pr["number"]), "--base", target])
+        except RuntimeError as error:
+            print(f"  Error updating PR #{pr['number']}: {error}", file=sys.stderr)
+            continue
+        changed += 1
 
     if not updates:
-        print("All PRs already have correct target branches.")
+        print("All open PRs already have correct target branches.")
+    return changed
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    parser = argparse.ArgumentParser(
+        description="Create and maintain stacked GitHub PRs from jj bookmarks."
+    )
+    parser.add_argument(
+        "--dry-run",
+        "-n",
+        action="store_true",
+        help="Prompt and preview changes without making them",
+    )
+    parser.add_argument(
+        "--verbose", "-v", action="store_true", help="Show detailed output"
+    )
+    args = parser.parse_args(argv)
+
+    for tool in ["jj", "gh"]:
+        try:
+            run_command([tool, "--version"])
+        except (RuntimeError, FileNotFoundError):
+            print(f"Error: '{tool}' command not found", file=sys.stderr)
+            raise SystemExit(1)
+
+    if args.verbose:
+        print("Fetching bookmarks and commit descriptions from jj...")
+    try:
+        bookmarks = get_bookmarks()
+        commit_parents = get_commit_parents()
+    except RuntimeError as error:
+        print(f"Error fetching jj data: {error}", file=sys.stderr)
+        raise SystemExit(1)
+
+    if not bookmarks:
+        print("No bookmarks found.")
         return
 
-    # Apply updates
-    for update in updates:
-        msg = f"PR #{update['pr_number']} ({update['bookmark']}): {update['current_base']} → {update['new_base']}"
+    bookmark_to_commit = {
+        name: bookmark.commit_id for name, bookmark in bookmarks.items()
+    }
+    commit_to_bookmarks: dict[str, list[str]] = {}
+    for name, commit in bookmark_to_commit.items():
+        commit_to_bookmarks.setdefault(commit, []).append(name)
+    for names in commit_to_bookmarks.values():
+        names.sort()
 
-        if args.dry_run:
-            print(f"Would update: {msg}")
-        else:
-            print(f"Updating: {msg}")
-            try:
-                run_command(
-                    [
-                        "gh",
-                        "pr",
-                        "edit",
-                        str(update["pr_number"]),
-                        "--base",
-                        update["new_base"],
-                    ]
-                )
-            except RuntimeError as e:
-                print(f"  Error: {e}", file=sys.stderr)
+    if args.verbose:
+        print(f"Found {len(bookmarks)} bookmarks")
+        print("Fetching branches, PRs, and the default branch from GitHub...")
+    try:
+        github_branches = get_github_branches()
+        prs = get_prs()
+        default_branch = get_default_branch()
+    except (RuntimeError, json.JSONDecodeError) as error:
+        print(f"Error fetching GitHub data: {error}", file=sys.stderr)
+        raise SystemExit(1)
+
+    open_prs = get_open_prs(prs)
+    existing_open_bookmarks = set(open_prs) & set(bookmarks)
+    candidates = find_draft_candidates(bookmarks, github_branches, prs, default_branch)
+
+    if args.verbose:
+        print(f"Default branch: {default_branch}")
+        print(
+            f"Found {len(open_prs)} open PRs and {len(candidates)} draft candidate(s)"
+        )
+
+    successful_drafts, draft_count = create_missing_drafts(
+        candidates,
+        bookmarks,
+        bookmark_to_commit,
+        commit_to_bookmarks,
+        commit_parents,
+        existing_open_bookmarks,
+        default_branch,
+        args.dry_run,
+    )
+
+    pr_bases = existing_open_bookmarks | successful_drafts
+    updated_count = retarget_open_prs(
+        open_prs,
+        bookmark_to_commit,
+        commit_to_bookmarks,
+        commit_parents,
+        pr_bases,
+        default_branch,
+        args.dry_run,
+    )
 
     if args.dry_run:
-        print(f"\nDry run complete. {len(updates)} PR(s) would be updated.")
+        print(
+            f"\nDry run complete. {draft_count} draft PR(s) would be created; "
+            f"{updated_count} PR(s) would be updated."
+        )
     else:
-        print(f"\nDone. Updated {len(updates)} PR(s).")
+        print(
+            f"\nDone. Created {draft_count} draft PR(s); updated {updated_count} PR(s)."
+        )
 
 
 if __name__ == "__main__":
