@@ -21,6 +21,17 @@ When working with stacked branches in Jujutsu, each PR should target the previou
    - [GitHub CLI](https://cli.github.com/) (authenticated)
    - Python 3.9+
 
+Alternatively, with [Nix](https://nixos.org/), the flake provides Python,
+Jujutsu, and the GitHub CLI at runtime:
+
+```bash
+nix run . -- --dry-run
+```
+
+Arguments after `--` are forwarded to `jj-stacked-prs`. The GitHub CLI must
+still be authenticated (for example, with `gh auth login`), and the command
+must be run in a jj repository with a GitHub remote.
+
 ## Usage
 
 Run from any jj repository with a GitHub remote:
@@ -34,6 +45,9 @@ Run from any jj repository with a GitHub remote:
 
 # Verbose output
 ./jj_stacked_prs.py --verbose
+
+# Run through Nix (arguments after -- are passed to the tool)
+nix run . -- --verbose --dry-run
 ```
 
 ## Example
