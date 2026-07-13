@@ -12,7 +12,10 @@ import subprocess
 import sys
 from collections import deque
 from dataclasses import dataclass
-from typing import Callable, Optional, Sequence
+from typing import Callable, Literal, Optional, Sequence
+
+
+CreationChoice = Literal["regular", "draft", "skip"]
 
 
 @dataclass(frozen=True)
@@ -153,7 +156,7 @@ def get_open_prs(prs: Sequence[dict]) -> dict[str, dict]:
     }
 
 
-def find_draft_candidates(
+def find_pr_candidates(
     bookmarks: dict[str, Bookmark],
     github_branches: set[str],
     prs: Sequence[dict],
@@ -261,39 +264,42 @@ def find_target_branch(
     return default_branch
 
 
-def prompt_for_draft(
+def prompt_for_pr(
     branch: str,
     title: str,
     base: str,
     input_fn: Optional[Callable[[str], str]] = None,
-) -> Optional[bool]:
-    """Ask whether to create a draft; return None when stdin reaches EOF."""
+) -> Optional[CreationChoice]:
+    """Ask what kind of PR to create; return None when stdin reaches EOF."""
     if input_fn is None:
         input_fn = input
 
-    print(f"Draft PR for '{branch}':")
+    print(f"PR for '{branch}':")
     print(f"  Title: {title}")
     print(f"  Base: {base}")
     while True:
         try:
-            answer = input_fn("Create draft PR? [y/n] ").strip().lower()
+            answer = input_fn("Create PR? [y/d/n] ").strip().lower()
         except EOFError:
             return None
         if answer in {"y", "yes"}:
-            return True
+            return "regular"
+        if answer in {"d", "draft"}:
+            return "draft"
         if answer in {"n", "no"}:
-            return False
-        print("Please answer 'y' or 'n'.")
+            return "skip"
+        print("Please answer 'y', 'd', or 'n'.")
 
 
-def create_draft_pr(branch: str, base: str, title: str, body: str) -> None:
-    """Create a draft PR using fully non-interactive gh arguments."""
-    run_command(
+def create_pr(
+    branch: str, base: str, title: str, body: str, draft: bool
+) -> None:
+    """Create a PR using fully non-interactive gh arguments."""
+    command = ["gh", "pr", "create"]
+    if draft:
+        command.append("--draft")
+    command.extend(
         [
-            "gh",
-            "pr",
-            "create",
-            "--draft",
             "--head",
             branch,
             "--base",
@@ -304,9 +310,10 @@ def create_draft_pr(branch: str, base: str, title: str, body: str) -> None:
             body,
         ]
     )
+    run_command(command)
 
 
-def create_missing_drafts(
+def create_missing_prs(
     candidates: set[str],
     bookmarks: dict[str, Bookmark],
     bookmark_to_commit: dict[str, str],
@@ -316,7 +323,7 @@ def create_missing_drafts(
     default_branch: str,
     dry_run: bool,
 ) -> tuple[set[str], int]:
-    """Prompt for eligible bookmarks and return successful/simulated drafts."""
+    """Prompt for eligible bookmarks and return successful/simulated PRs."""
     successful = set()
     count = 0
     ordered = order_bookmarks_ancestor_first(
@@ -343,29 +350,31 @@ def create_missing_drafts(
             bookmarks_with_prs | successful,
             default_branch,
         )
-        accepted = prompt_for_draft(branch, title, base)
-        if accepted is None:
+        choice = prompt_for_pr(branch, title, base)
+        if choice is None:
             remaining = len(ordered) - index - 1
             suffix = f" ({remaining} remaining)" if remaining else ""
-            print(f"Input closed; skipping further draft PR prompts{suffix}.")
+            print(f"Input closed; skipping further PR prompts{suffix}.")
             break
-        if not accepted:
-            print(f"Skipped draft PR for '{branch}'.")
+        if choice == "skip":
+            print(f"Skipped PR for '{branch}'.")
             continue
 
+        draft = choice == "draft"
+        pr_label = "draft PR" if draft else "PR"
         if dry_run:
-            print(f"Would create draft PR: {branch} → {base} (title: {title})")
+            print(f"Would create {pr_label}: {branch} → {base} (title: {title})")
             successful.add(branch)
             count += 1
             continue
 
-        print(f"Creating draft PR: {branch} → {base}")
+        print(f"Creating {pr_label}: {branch} → {base}")
         try:
-            create_draft_pr(branch, base, title, body)
+            create_pr(branch, base, title, body, draft)
         except RuntimeError as error:
-            print(f"  Error creating draft PR for '{branch}': {error}", file=sys.stderr)
+            print(f"  Error creating PR for '{branch}': {error}", file=sys.stderr)
             continue
-        print(f"Created draft PR for '{branch}'.")
+        print(f"Created {pr_label} for '{branch}'.")
         successful.add(branch)
         count += 1
 
@@ -474,15 +483,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     open_prs = get_open_prs(prs)
     existing_open_bookmarks = set(open_prs) & set(bookmarks)
-    candidates = find_draft_candidates(bookmarks, github_branches, prs, default_branch)
+    candidates = find_pr_candidates(bookmarks, github_branches, prs, default_branch)
 
     if args.verbose:
         print(f"Default branch: {default_branch}")
         print(
-            f"Found {len(open_prs)} open PRs and {len(candidates)} draft candidate(s)"
+            f"Found {len(open_prs)} open PRs and "
+            f"{len(candidates)} PR creation candidate(s)"
         )
 
-    successful_drafts, draft_count = create_missing_drafts(
+    successful_prs, created_count = create_missing_prs(
         candidates,
         bookmarks,
         bookmark_to_commit,
@@ -493,7 +503,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         args.dry_run,
     )
 
-    pr_bases = existing_open_bookmarks | successful_drafts
+    pr_bases = existing_open_bookmarks | successful_prs
     updated_count = retarget_open_prs(
         open_prs,
         bookmark_to_commit,
@@ -506,12 +516,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     if args.dry_run:
         print(
-            f"\nDry run complete. {draft_count} draft PR(s) would be created; "
+            f"\nDry run complete. {created_count} PR(s) would be created; "
             f"{updated_count} PR(s) would be updated."
         )
     else:
         print(
-            f"\nDone. Created {draft_count} draft PR(s); updated {updated_count} PR(s)."
+            f"\nDone. Created {created_count} PR(s); updated {updated_count} PR(s)."
         )
 
 

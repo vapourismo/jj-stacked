@@ -56,7 +56,7 @@ class DiscoveryTests(unittest.TestCase):
             {"headRefName": "closed", "state": "CLOSED"},
         ]
         self.assertEqual(
-            stacked.find_draft_candidates(self.bookmarks, github, prs, "main"),
+            stacked.find_pr_candidates(self.bookmarks, github, prs, "main"),
             {"closed", "fresh"},
         )
 
@@ -74,7 +74,7 @@ class DiscoveryTests(unittest.TestCase):
             {"headRefName": "closed-only", "state": "CLOSED"},
         ]
         self.assertEqual(
-            stacked.find_draft_candidates(bms, github, prs, "main"),
+            stacked.find_pr_candidates(bms, github, prs, "main"),
             {"closed-only"},
         )
 
@@ -91,21 +91,43 @@ class OrderingAndPromptTests(unittest.TestCase):
             ["b-other", "z-parent", "a-child"],
         )
 
-    def test_prompt_retries_invalid_input_and_is_case_insensitive(self):
-        answers = iter(["maybe", " YeS "])
+    def test_prompt_accepts_short_and_long_choices_case_insensitively(self):
+        cases = {
+            "y": "regular",
+            " YeS ": "regular",
+            "d": "draft",
+            " DrAfT ": "draft",
+            "n": "skip",
+            " No ": "skip",
+        }
+        for answer, expected in cases.items():
+            with self.subTest(answer=answer):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    result = stacked.prompt_for_pr(
+                        "feature", "Title", "main", lambda _: answer
+                    )
+                self.assertEqual(result, expected)
+
+    def test_prompt_retries_invalid_input_and_shows_three_choices(self):
+        answers = iter(["maybe", " DRAFT "])
+        prompts = []
         output = io.StringIO()
+
+        def answer(prompt):
+            prompts.append(prompt)
+            return next(answers)
+
         with contextlib.redirect_stdout(output):
-            result = stacked.prompt_for_draft(
-                "feature", "Title", "main", lambda _: next(answers)
-            )
-        self.assertTrue(result)
-        self.assertIn("Please answer 'y' or 'n'.", output.getvalue())
+            result = stacked.prompt_for_pr("feature", "Title", "main", answer)
+        self.assertEqual(result, "draft")
+        self.assertEqual(prompts, ["Create PR? [y/d/n] "] * 2)
+        self.assertIn("Please answer 'y', 'd', or 'n'.", output.getvalue())
 
     def test_prompt_returns_none_on_eof(self):
         def eof(_):
             raise EOFError
 
-        self.assertIsNone(stacked.prompt_for_draft("feature", "Title", "main", eof))
+        self.assertIsNone(stacked.prompt_for_pr("feature", "Title", "main", eof))
 
 
 class CreationTests(unittest.TestCase):
@@ -118,12 +140,12 @@ class CreationTests(unittest.TestCase):
         self.reverse = {"c1": ["parent"], "c2": ["child"]}
         self.parents = {"c1": ["root"], "c2": ["c1"], "root": []}
 
-    @patch("builtins.input", side_effect=["y", "y"])
-    @patch.object(stacked, "create_draft_pr")
-    def test_accepted_drafts_use_dynamic_stacked_bases_and_exact_arguments(
+    @patch("builtins.input", side_effect=["y", "draft"])
+    @patch.object(stacked, "create_pr")
+    def test_mixed_pr_types_use_dynamic_stacked_bases_and_exact_arguments(
         self, create, _input
     ):
-        successful, count = stacked.create_missing_drafts(
+        successful, count = stacked.create_missing_prs(
             {"child", "parent"},
             self.bookmarks,
             self.commits,
@@ -138,15 +160,15 @@ class CreationTests(unittest.TestCase):
         self.assertEqual(
             create.call_args_list,
             [
-                call("parent", "main", "Parent title", "Parent body"),
-                call("child", "parent", "Child title", "Child body"),
+                call("parent", "main", "Parent title", "Parent body", False),
+                call("child", "parent", "Child title", "Child body", True),
             ],
         )
 
     @patch("builtins.input", side_effect=["n", "y"])
-    @patch.object(stacked, "create_draft_pr")
+    @patch.object(stacked, "create_pr")
     def test_declined_parent_is_not_a_descendant_base(self, create, _input):
-        successful, count = stacked.create_missing_drafts(
+        successful, count = stacked.create_missing_prs(
             {"parent", "child"},
             self.bookmarks,
             self.commits,
@@ -158,18 +180,20 @@ class CreationTests(unittest.TestCase):
         )
         self.assertEqual(successful, {"child"})
         self.assertEqual(count, 1)
-        create.assert_called_once_with("child", "main", "Child title", "Child body")
+        create.assert_called_once_with(
+            "child", "main", "Child title", "Child body", False
+        )
 
-    @patch("builtins.input", side_effect=["y", "y"])
+    @patch("builtins.input", side_effect=["d", "y"])
     @patch.object(
         stacked,
-        "create_draft_pr",
+        "create_pr",
         side_effect=[RuntimeError("creation failed"), None],
     )
     def test_failed_creation_continues_and_does_not_become_base(self, create, _input):
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
-            successful, count = stacked.create_missing_drafts(
+            successful, count = stacked.create_missing_prs(
                 {"parent", "child"},
                 self.bookmarks,
                 self.commits,
@@ -182,50 +206,62 @@ class CreationTests(unittest.TestCase):
         self.assertEqual(successful, {"child"})
         self.assertEqual(count, 1)
         self.assertEqual(
-            create.call_args_list[1], call("child", "main", "Child title", "Child body")
+            create.call_args_list,
+            [
+                call("parent", "main", "Parent title", "Parent body", True),
+                call("child", "main", "Child title", "Child body", False),
+            ],
         )
         self.assertIn("creation failed", stderr.getvalue())
+        self.assertIn("Error creating PR for 'parent'", stderr.getvalue())
 
-    @patch("builtins.input", side_effect=["yes", "YES"])
-    @patch.object(stacked, "create_draft_pr")
+    @patch("builtins.input", side_effect=["yes", "DRAFT"])
+    @patch.object(stacked, "create_pr")
     def test_dry_run_simulates_bases_without_mutating(self, create, _input):
-        successful, count = stacked.create_missing_drafts(
-            {"parent", "child"},
-            self.bookmarks,
-            self.commits,
-            self.reverse,
-            self.parents,
-            set(),
-            "main",
-            True,
-        )
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            successful, count = stacked.create_missing_prs(
+                {"parent", "child"},
+                self.bookmarks,
+                self.commits,
+                self.reverse,
+                self.parents,
+                set(),
+                "main",
+                True,
+            )
         self.assertEqual(successful, {"parent", "child"})
         self.assertEqual(count, 2)
         create.assert_not_called()
+        self.assertIn("Would create PR: parent → main", output.getvalue())
+        self.assertIn("Would create draft PR: child → parent", output.getvalue())
 
     @patch("builtins.input", side_effect=EOFError)
-    @patch.object(stacked, "create_draft_pr")
+    @patch.object(stacked, "create_pr")
     def test_eof_stops_all_remaining_prompts(self, create, user_input):
-        successful, count = stacked.create_missing_drafts(
-            {"parent", "child"},
-            self.bookmarks,
-            self.commits,
-            self.reverse,
-            self.parents,
-            set(),
-            "main",
-            False,
-        )
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            successful, count = stacked.create_missing_prs(
+                {"parent", "child"},
+                self.bookmarks,
+                self.commits,
+                self.reverse,
+                self.parents,
+                set(),
+                "main",
+                False,
+            )
         self.assertEqual((successful, count), (set(), 0))
         self.assertEqual(user_input.call_count, 1)
         create.assert_not_called()
+        self.assertIn("skipping further PR prompts (1 remaining)", output.getvalue())
 
     @patch("builtins.input")
     def test_blank_title_is_warned_and_not_prompted(self, user_input):
         bms = bookmarks(blank=("c1", "\nBody"))
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
-            result = stacked.create_missing_drafts(
+            result = stacked.create_missing_prs(
                 {"blank"},
                 bms,
                 {"blank": "c1"},
@@ -240,8 +276,27 @@ class CreationTests(unittest.TestCase):
         self.assertIn("blank title", stderr.getvalue())
 
     @patch.object(stacked, "run_command")
-    def test_create_command_contains_all_noninteractive_arguments(self, run):
-        stacked.create_draft_pr("branch", "base", "Title", "Body\ntext")
+    def test_regular_create_command_omits_draft_and_is_noninteractive(self, run):
+        stacked.create_pr("branch", "base", "Title", "Body\ntext", False)
+        run.assert_called_once_with(
+            [
+                "gh",
+                "pr",
+                "create",
+                "--head",
+                "branch",
+                "--base",
+                "base",
+                "--title",
+                "Title",
+                "--body",
+                "Body\ntext",
+            ]
+        )
+
+    @patch.object(stacked, "run_command")
+    def test_draft_create_command_includes_draft_and_is_noninteractive(self, run):
+        stacked.create_pr("branch", "base", "Title", "Body\ntext", True)
         run.assert_called_once_with(
             [
                 "gh",
@@ -290,15 +345,33 @@ class WorkflowTests(unittest.TestCase):
         return calls, run
 
     @patch("builtins.input", return_value="y")
-    def test_creates_draft_when_no_open_prs_exist(self, _input):
+    def test_y_creates_regular_pr_when_no_open_prs_exist(self, _input):
         calls, run = self.command_fixture([], branches=("main", "parent"))
+        output = io.StringIO()
         with patch.object(stacked, "run_command", side_effect=run):
-            stacked.main([])
+            with contextlib.redirect_stdout(output):
+                stacked.main(["--verbose"])
         creates = [cmd for cmd in calls if cmd[:3] == ["gh", "pr", "create"]]
         self.assertEqual(len(creates), 1)
-        self.assertEqual(creates[0][5:9], ["parent", "--base", "main", "--title"])
+        self.assertNotIn("--draft", creates[0])
+        self.assertEqual(
+            creates[0][3:],
+            [
+                "--head",
+                "parent",
+                "--base",
+                "main",
+                "--title",
+                "Parent title",
+                "--body",
+                "Parent body",
+            ],
+        )
+        self.assertIn("1 PR creation candidate(s)", output.getvalue())
+        self.assertIn("Creating PR: parent → main", output.getvalue())
+        self.assertIn("Done. Created 1 PR(s); updated 0 PR(s).", output.getvalue())
 
-    @patch("builtins.input", return_value="yes")
+    @patch("builtins.input", return_value="draft")
     def test_parent_draft_is_created_before_existing_child_is_retargeted(self, _input):
         prs = [
             {
@@ -319,6 +392,7 @@ class WorkflowTests(unittest.TestCase):
             i for i, cmd in enumerate(calls) if cmd[:3] == ["gh", "pr", "edit"]
         )
         self.assertLess(create_index, edit_index)
+        self.assertIn("--draft", calls[create_index])
         self.assertEqual(
             calls[edit_index], ["gh", "pr", "edit", "7", "--base", "parent"]
         )
@@ -341,7 +415,7 @@ class WorkflowTests(unittest.TestCase):
                 stacked.main(["--dry-run"])
         self.assertFalse(any(cmd[:3] == ["gh", "pr", "create"] for cmd in calls))
         self.assertFalse(any(cmd[:3] == ["gh", "pr", "edit"] for cmd in calls))
-        self.assertIn("1 draft PR(s) would be created", output.getvalue())
+        self.assertIn("1 PR(s) would be created", output.getvalue())
         self.assertIn("1 PR(s) would be updated", output.getvalue())
 
 
