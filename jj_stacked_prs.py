@@ -171,6 +171,32 @@ def find_pr_candidates(
     return set(bookmarks) & github_branches - {default_branch} - suppressed
 
 
+def find_bookmarks_behind_default(
+    default_branch: str,
+    bookmark_to_commit: dict[str, str],
+    commit_parents: dict[str, list[str]],
+) -> set[str]:
+    """Return bookmarks whose tips are strict ancestors of the local default."""
+    default_commit = bookmark_to_commit.get(default_branch)
+    if default_commit is None:
+        return set()
+
+    ancestor_commits = set()
+    queue = deque(commit_parents.get(default_commit, []))
+    while queue:
+        commit = queue.popleft()
+        if commit in ancestor_commits:
+            continue
+        ancestor_commits.add(commit)
+        queue.extend(commit_parents.get(commit, []))
+
+    return {
+        bookmark
+        for bookmark, commit in bookmark_to_commit.items()
+        if commit in ancestor_commits
+    }
+
+
 def _ancestor_candidate_bookmarks(
     bookmark: str,
     candidates: set[str],
@@ -482,11 +508,25 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         raise SystemExit(1)
 
     open_prs = get_open_prs(prs)
-    existing_open_bookmarks = set(open_prs) & set(bookmarks)
-    candidates = find_pr_candidates(bookmarks, github_branches, prs, default_branch)
+    ignored_bookmarks = find_bookmarks_behind_default(
+        default_branch,
+        bookmark_to_commit,
+        commit_parents,
+    )
+    eligible_open_prs = {
+        bookmark: pr
+        for bookmark, pr in open_prs.items()
+        if bookmark not in ignored_bookmarks
+    }
+    existing_open_bookmarks = set(eligible_open_prs) & set(bookmarks)
+    candidates = (
+        find_pr_candidates(bookmarks, github_branches, prs, default_branch)
+        - ignored_bookmarks
+    )
 
     if args.verbose:
         print(f"Default branch: {default_branch}")
+        print(f"Ignoring {len(ignored_bookmarks)} bookmark(s) behind default branch")
         print(
             f"Found {len(open_prs)} open PRs and "
             f"{len(candidates)} PR creation candidate(s)"
@@ -505,7 +545,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     pr_bases = existing_open_bookmarks | successful_prs
     updated_count = retarget_open_prs(
-        open_prs,
+        eligible_open_prs,
         bookmark_to_commit,
         commit_to_bookmarks,
         commit_parents,

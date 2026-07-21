@@ -79,6 +79,42 @@ class DiscoveryTests(unittest.TestCase):
         )
 
 
+class BehindDefaultTests(unittest.TestCase):
+    def test_finds_only_strict_ancestors_across_all_merge_parents(self):
+        commits = {
+            "main": "merge",
+            "behind": "left",
+            "merge-parent": "right",
+            "deep-behind": "root",
+            "equal-tip": "merge",
+            "ahead": "ahead",
+            "diverged": "diverged",
+        }
+        parents = {
+            "merge": ["left", "right"],
+            "left": ["root"],
+            "right": ["root"],
+            "ahead": ["merge"],
+            "diverged": ["root"],
+            "root": [],
+        }
+
+        self.assertEqual(
+            stacked.find_bookmarks_behind_default("main", commits, parents),
+            {"behind", "merge-parent", "deep-behind"},
+        )
+
+    def test_returns_empty_when_default_bookmark_is_not_local(self):
+        self.assertEqual(
+            stacked.find_bookmarks_behind_default(
+                "main",
+                {"old": "c0", "feature": "c1"},
+                {"c1": ["c0"], "c0": []},
+            ),
+            set(),
+        )
+
+
 class OrderingAndPromptTests(unittest.TestCase):
     def test_orders_ancestors_first_and_uses_alphabetical_ready_order(self):
         commits = {"z-parent": "c1", "a-child": "c2", "b-other": "d1"}
@@ -317,21 +353,31 @@ class CreationTests(unittest.TestCase):
 
 class WorkflowTests(unittest.TestCase):
     @staticmethod
-    def command_fixture(prs, branches=("main", "parent", "child")):
+    def command_fixture(
+        prs,
+        branches=("main", "parent", "child"),
+        bookmark_output=None,
+        log_output=None,
+    ):
         calls = []
+
+        if bookmark_output is None:
+            bookmark_output = (
+                'main\tc0\t"Main"\n'
+                'parent\tc1\t"Parent title\\n\\nParent body\\n"\n'
+                'child\tc2\t"Child title\\n"\n'
+            )
+        if log_output is None:
+            log_output = "c2\tc1\nc1\tc0\nc0\t\n"
 
         def run(cmd):
             calls.append(cmd)
             if cmd in (["jj", "--version"], ["gh", "--version"]):
                 return "version\n"
             if cmd[:3] == ["jj", "bookmark", "list"]:
-                return (
-                    'main\tc0\t"Main"\n'
-                    'parent\tc1\t"Parent title\\n\\nParent body\\n"\n'
-                    'child\tc2\t"Child title\\n"\n'
-                )
+                return bookmark_output
             if cmd[:2] == ["jj", "log"]:
-                return "c2\tc1\nc1\tc0\nc0\t\n"
+                return log_output
             if cmd[:3] == ["gh", "api", "--paginate"]:
                 return "\n".join(branches) + "\n"
             if cmd[:3] == ["gh", "pr", "list"]:
@@ -417,6 +463,77 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(any(cmd[:3] == ["gh", "pr", "edit"] for cmd in calls))
         self.assertIn("1 PR(s) would be created", output.getvalue())
         self.assertIn("1 PR(s) would be updated", output.getvalue())
+
+    @patch("builtins.input")
+    def test_behind_bookmark_is_not_prompted_for_pr_creation(self, user_input):
+        calls, run = self.command_fixture(
+            [],
+            branches=("main", "old"),
+            bookmark_output='old\tc0\t"Old title"\nmain\tc1\t"Main"\n',
+            log_output="c1\tc0\nc0\t\n",
+        )
+        output = io.StringIO()
+        with patch.object(stacked, "run_command", side_effect=run):
+            with contextlib.redirect_stdout(output):
+                stacked.main(["--verbose", "--dry-run"])
+
+        user_input.assert_not_called()
+        self.assertFalse(any(cmd[:3] == ["gh", "pr", "create"] for cmd in calls))
+        self.assertIn("Ignoring 1 bookmark(s) behind default branch", output.getvalue())
+        self.assertIn("0 PR creation candidate(s)", output.getvalue())
+
+    @patch("builtins.input")
+    def test_behind_open_pr_is_untouched_and_not_used_as_base(self, user_input):
+        prs = [
+            {
+                "headRefName": "old",
+                "baseRefName": "main",
+                "number": 1,
+                "state": "OPEN",
+                "isDraft": False,
+            },
+            {
+                "headRefName": "child",
+                "baseRefName": "old",
+                "number": 2,
+                "state": "OPEN",
+                "isDraft": False,
+            },
+        ]
+        calls, run = self.command_fixture(
+            prs,
+            branches=("main", "old", "child"),
+            bookmark_output=(
+                'old\tc0\t"Old"\n'
+                'main\tc1\t"Main"\n'
+                'child\tc2\t"Child"\n'
+            ),
+            log_output="c2\tc1\nc1\tc0\nc0\t\n",
+        )
+        with patch.object(stacked, "run_command", side_effect=run):
+            stacked.main([])
+
+        user_input.assert_not_called()
+        edits = [cmd for cmd in calls if cmd[:3] == ["gh", "pr", "edit"]]
+        self.assertEqual(edits, [["gh", "pr", "edit", "2", "--base", "main"]])
+
+    @patch("builtins.input", return_value="y")
+    def test_missing_local_default_disables_filtering(self, user_input):
+        calls, run = self.command_fixture(
+            [],
+            branches=("main", "old"),
+            bookmark_output='old\tc0\t"Old title"\n',
+            log_output="c0\t\n",
+        )
+        output = io.StringIO()
+        with patch.object(stacked, "run_command", side_effect=run):
+            with contextlib.redirect_stdout(output):
+                stacked.main(["--verbose", "--dry-run"])
+
+        user_input.assert_called_once_with("Create PR? [y/d/n] ")
+        self.assertFalse(any(cmd[:3] == ["gh", "pr", "create"] for cmd in calls))
+        self.assertIn("Ignoring 0 bookmark(s) behind default branch", output.getvalue())
+        self.assertIn("Would create PR: old → main", output.getvalue())
 
 
 if __name__ == "__main__":

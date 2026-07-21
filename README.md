@@ -97,12 +97,24 @@ A bookmark is offered for PR creation when all of the following are true:
 - it is a local jj bookmark and a branch with the same name exists in the
   current GitHub repository
 - it is not the repository's default branch
+- its tip is not behind the local default-branch bookmark
 - it has no open or merged PR
 
 A branch with only closed PRs is eligible for a new PR. Remote-only GitHub
 branches and local-only bookmarks are ignored, and the tool never pushes a
 bookmark. Prompts are ordered ancestor-first, with alphabetical ordering used
 for unrelated bookmarks.
+
+"Behind" means that the bookmark tip is a strict ancestor of the local bookmark
+whose name matches GitHub's default branch. Bookmarks at the same commit as the
+default branch, ahead of it, or diverged from it remain eligible. If the GitHub
+default branch has no matching local bookmark, behind-default filtering is
+disabled for that run.
+
+Open PRs for behind-default bookmarks are left untouched and cannot be used as
+stacked bases. Ancestry traversal still passes through their commits, so an
+eligible descendant falls back to the nearest non-ignored PR bookmark or the
+default branch.
 
 The PR title is the first line of the bookmark tip commit's description. The
 remaining lines become the body after surrounding blank lines are removed;
@@ -120,10 +132,11 @@ continues, but that branch is not used as a base for descendants.
 
 1. Queries jj for local bookmarks, tip commit descriptions, and commit ancestry
 2. Fetches all GitHub branches, the default branch, and PRs in every state
-3. Offers eligible bookmarks for PR creation in ancestor-first order
-4. For each accepted PR and existing open PR, traverses ancestors with BFS
+3. Excludes bookmarks strictly behind the local default branch
+4. Offers eligible bookmarks for PR creation in ancestor-first order
+5. For each accepted PR and existing open PR, traverses ancestors with BFS
    to find the nearest bookmark with an open PR
-5. Updates existing open PRs whose current base differs from the computed target
+6. Updates existing open PRs whose current base differs from the computed target
 
 ## License
 
